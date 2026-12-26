@@ -13,7 +13,7 @@
 <body>
 <div id="readProgress" aria-hidden="true"></div>
 <header id="siteHeader"></header>
-<main id="app" tabindex="0"></main>
+<main id="app" tabindex="0"><div style="padding:180px 24px;text-align:center" class="muted">Loading the reading room…</div></main>
 <footer class="site-footer">
   <div class="wrap footer-grid">
     <div>
@@ -45,11 +45,13 @@
   </div>
   <div class="wrap foot-bar">
     <span>© 2026 Emonium.com</span>
-    <span class="muted">Rendered with WebGL2 motion graphics · Articles are stored locally in this browser build</span>
+    <span class="muted">Rendered with WebGL2 motion graphics · Shared database via Supabase</span>
   </div>
 </footer>
 <div id="toasts" aria-live="polite"></div>
 <script src="js/webgl.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<script src="js/config.js"></script>
 <script src="js/store.js"></script>
 <script src="js/app.js"></script>
 </body>

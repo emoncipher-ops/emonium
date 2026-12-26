@@ -349,17 +349,8 @@
 
   /* ---------------- views: auth ---------------- */
   function demoBox() {
-    var rows = [
-      ['Owner', 'owner@emonium.com', 'owner1234'],
-      ['Moderator', 'mod@emonium.com', 'mod1234'],
-      ['Poster', 'poster@emonium.com', 'poster1234'],
-      ['Viewer', 'viewer@emonium.com', 'viewer1234']
-    ];
-    return '<div class="demo-box"><h4>Demo accounts — click to autofill</h4>' +
-      rows.map(function (r) {
-        return '<div class="demo-row"><button class="btn btn-sm" data-action="demo-fill" data-email="' + r[1] + '" data-pass="' + r[2] + '">Use as ' + r[0] + '</button><code>' + r[1] + ' · ' + r[2] + '</code></div>';
-      }).join('') +
-      '<p class="hint" style="margin:8px 0 0">Or create your own account below — your first article as a poster starts in the mod queue.</p></div>';
+    return '<div class="demo-box"><h4>Shared database is live</h4>' +
+      '<p class="hint" style="margin:0">One account works on every device. <a href="#/signup" style="color:var(--gold2);font-weight:700">Sign up free</a> — posters post for moderator review, moderators apply and are approved by the owner. The first account created can be promoted to Owner from the Supabase SQL Editor.</p></div>';
   }
   function viewLogin(u) {
     if (u) { setTimeout(function () { go('#/dashboard'); }, 0); return '<div class="page wrap"></div>'; }
@@ -716,8 +707,8 @@
       allRows +
       '</div>' +
 
-      '<div class="block"><h2>Housekeeping</h2><p class="sub">Restart the demo house to its seeded state (sample accounts and articles). This clears local changes in this browser.</p>' +
-      '<button class="btn btn-rose btn-sm" data-action="reset-demo" data-armed-text="Click again to reset everything">Reset demo data</button></div>' +
+      '<div class="block"><h2>Housekeeping</h2><p class="sub">Pull the latest shared data from the database (useful to see other devices\' changes without a full page reload).</p>' +
+      '<button class="btn btn-sm" data-action="reset-demo">Reload shared data</button></div>' +
       '</div>';
   }
 
@@ -855,10 +846,8 @@
     var u = user();
 
     if (action === 'logout') {
-      Store.setSession(null);
       flash = 'You have been logged out. See you soon.';
-      go('#/');
-      render();
+      Store.signOut().then(function () { go('#/'); render(); });
       return;
     }
     if (action === 'scroll-latest') {
@@ -1040,16 +1029,7 @@
       return;
     }
     if (action === 'reset-demo') {
-      if (!el.dataset.armed) {
-        el.dataset.armed = '1';
-        el.textContent = el.getAttribute('data-armed-text') || 'Confirm reset?';
-        setTimeout(function () { if (el.isConnected) { el.dataset.armed = ''; el.textContent = 'Reset demo data'; } }, 3500);
-        return;
-      }
-      Store.resetDemo();
-      flash = 'Demo house reset to its seeded state.';
-      go('#/');
-      render();
+      Store.reload().then(function () { flash = 'Shared data reloaded from the database.'; render(true); });
       return;
     }
   });
@@ -1064,14 +1044,22 @@
       e.preventDefault();
       var email = ($('#liEmail').value || '').trim().toLowerCase();
       var pass = $('#liPass').value || '';
-      var usr = D.users.find(function (x) { return x.email.toLowerCase() === email; });
-      if (!usr || usr.pass !== pass) { toast('Email or password does not match our records.', 'err'); return; }
-      Store.setSession(usr.id);
-      flash = 'Welcome back, ' + usr.name.split(' ')[0] + ' (' + roleLabel(usr.role) + ').';
-      if (usr.role === 'owner') go('#/owner');
-      else if (usr.role === 'moderator') go('#/queue');
-      else go('#/dashboard');
-      render();
+      Store.signIn(email, pass).then(async function (res) {
+        if (res.error) {
+          toast(res.error.message && res.error.message.indexOf('Email not confirmed') !== -1
+            ? 'Please confirm your email first — check your inbox for the link, then log in.'
+            : 'Email or password does not match our records.', 'err');
+          return;
+        }
+        await Store.reload();
+        var usr = Store.currentUser();
+        if (!usr) { toast('Signed in, but your profile could not be loaded. Please reload the page.', 'err'); return; }
+        flash = 'Welcome back, ' + usr.name.split(' ')[0] + ' (' + roleLabel(usr.role) + ').';
+        if (usr.role === 'owner') go('#/owner');
+        else if (usr.role === 'moderator') go('#/queue');
+        else go('#/dashboard');
+        render();
+      }).catch(function () { toast('Could not reach the database. Check your connection and try again.', 'err'); });
       return;
     }
 
@@ -1084,31 +1072,42 @@
       if (name.length < 2) { toast('Please enter your display name.', 'err'); return; }
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(semail)) { toast('That email does not look complete.', 'err'); return; }
       if (spass.length < 6) { toast('Password needs at least 6 characters.', 'err'); return; }
-      if (Store.userByEmail(semail)) { toast('An account with that email already exists — log in instead.', 'err'); return; }
-      var newUser = {
-        id: Store.uid('u'), name: name, email: semail, pass: spass,
-        role: role === 'moderator' ? 'mod-pending' : role, createdAt: Date.now()
-      };
-      Store.addUser(newUser);
-      if (role === 'moderator') {
-        Store.addApplication({
-          id: Store.uid('app'), userId: newUser.id, name: name, email: semail,
-          experience: ($('#suExp').value || '').trim(), reason: ($('#suReason').value || '').trim(),
-          prevRole: 'viewer', status: 'pending', createdAt: Date.now()
-        });
-        Store.setSession(newUser.id);
-        flash = 'Account created and mod application filed with the owner.';
-        go('#/dashboard'); render(); return;
-      }
-      Store.setSession(newUser.id);
-      if (role === 'poster') {
-        flash = 'Welcome, poster. Your first article goes to the moderators first.';
-        go('#/write');
-      } else {
-        flash = 'Welcome to Emonium, ' + name.split(' ')[0] + '.';
-        go('#/');
-      }
-      render();
+      var profileRole = role === 'moderator' ? 'mod-pending' : role;
+      Store.signUp({ name: name, email: semail, password: spass, profileRole: profileRole }).then(async function (res) {
+        if (res.error) {
+          toast(res.error.message && res.error.message.indexOf('already') !== -1
+            ? 'An account with that email already exists — log in instead.'
+            : (res.error.message || 'Signup failed. Please try again.'), 'err');
+          return;
+        }
+        if (!res.hasSession) {
+          flash = 'Account created — check your email and click the confirmation link, then log in.';
+          go('#/login'); render(); return;
+        }
+        await Store.reload();
+        if (role === 'moderator') {
+          var meNow = Store.currentUser();
+          if (meNow) {
+            var ins = await Store.insertApplication({
+              user_id: meNow.id, name: name, email: semail,
+              experience: ($('#suExp').value || '').trim(), reason: ($('#suReason').value || '').trim(),
+              prev_role: 'viewer', status: 'pending'
+            });
+            if (ins.error) console.warn('[Emonium] application insert', ins.error.message);
+            await Store.reload();
+          }
+          flash = 'Account created and mod application filed with the owner.';
+          go('#/dashboard'); render(); return;
+        }
+        if (role === 'poster') {
+          flash = 'Welcome, poster. Your first article goes to the moderators first.';
+          go('#/write');
+        } else {
+          flash = 'Welcome to Emonium, ' + name.split(' ')[0] + '.';
+          go('#/');
+        }
+        render();
+      }).catch(function () { toast('Could not reach the database. Check your connection and try again.', 'err'); });
       return;
     }
 
@@ -1126,17 +1125,37 @@
         if (aname.length < 2) { toast('Please enter your name.', 'err'); return; }
         if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(aemail)) { toast('That email does not look complete.', 'err'); return; }
         if (apass.length < 6) { toast('Choose a password of at least 6 characters.', 'err'); return; }
-        if (Store.userByEmail(aemail)) { toast('That email already has an account — log in, then apply.', 'err'); return; }
-        u = { id: Store.uid('u'), name: aname, email: aemail, pass: apass, role: 'mod-pending', createdAt: Date.now() };
-        Store.addUser(u);
-        Store.setSession(u.id);
-      } else {
-        if (myApplication(u) && myApplication(u).status === 'pending') { toast('Your application is already with the owner.', 'err'); return; }
+        Store.signUp({ name: aname, email: aemail, password: apass, profileRole: 'mod-pending' }).then(async function (res) {
+          if (res.error) {
+            toast(res.error.message && res.error.message.indexOf('already') !== -1
+              ? 'That email already has an account — log in, then apply.'
+              : (res.error.message || 'Signup failed. Please try again.'), 'err');
+            return;
+          }
+          if (!res.hasSession) {
+            flash = 'Account created — confirm your email, log in, then submit your application.';
+            go('#/login'); render(); return;
+          }
+          await Store.reload();
+          var meNow = Store.currentUser();
+          if (meNow) {
+            Store.addApplication({
+              id: Store.uid(), userId: meNow.id, name: meNow.name, email: meNow.email,
+              experience: exp, reason: reason, prevRole: 'viewer', status: 'pending', createdAt: Date.now()
+            });
+            await Store.save();
+            await Store.reload();
+          }
+          flash = 'Application submitted. The owner will review it — approval makes you a moderator.';
+          go('#/apply'); render();
+        }).catch(function () { toast('Could not reach the database. Check your connection and try again.', 'err'); });
+        return;
       }
+      if (myApplication(u) && myApplication(u).status === 'pending') { toast('Your application is already with the owner.', 'err'); return; }
       var prevRole = (u.role === 'poster') ? 'poster' : 'viewer';
       if (u.role === 'viewer' || u.role === 'poster') { u.role = 'mod-pending'; Store.save(); }
       Store.addApplication({
-        id: Store.uid('app'), userId: u.id, name: u.name, email: u.email,
+        id: Store.uid(), userId: u.id, name: u.name, email: u.email,
         experience: exp, reason: reason,
         prevRole: prevRole,
         status: 'pending', createdAt: Date.now()
@@ -1209,5 +1228,14 @@
   }, { passive: true });
 
   window.addEventListener('hashchange', function () { render(); });
-  render();
+  window.addEventListener('emonium-data', function () {
+    var a = document.activeElement;
+    var typing = a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT' || a.isContentEditable);
+    if (!typing) render(true);
+  });
+  window.addEventListener('emonium-sync-error', function (e) {
+    toast('A change could not be saved to the shared database' + (e.detail && e.detail.message ? ': ' + e.detail.message : '') + '.', 'err');
+  });
+  if (Store.ready && Store.ready.then) Store.ready.then(function () { render(); });
+  else render();
 })();

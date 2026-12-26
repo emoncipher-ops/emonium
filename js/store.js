@@ -1,13 +1,25 @@
-/* Emonium data layer — localStorage-backed store.
-   Roles: owner | moderator | poster | viewer | mod-pending
-   Article flow: poster submits -> pending -> moderator verifies ->
-   published (or rejected with a reason). Mods themselves are verified
-   by the owner from mod applications. */
+/* Emonium data layer — shared Supabase database.
+   The UI (app.js) works on a synchronous in-memory cache shaped like the
+   original local store. This layer loads profiles/articles/applications
+   from Supabase, keeps a local backup on disk, and syncs changes back
+   by diffing rows against the last-synced snapshot. Auth is Supabase
+   email/password; the profiles table (created by a DB trigger on signup)
+   carries name + role. */
 (function () {
-  var DB_KEY = 'emonium_v1';
-  var SESSION_KEY = 'emonium_session_v1';
+  var cfg = window.EMONIUM_CONFIG || {};
+  var sb = null;
+  try {
+    if (window.supabase && cfg.url && cfg.key) sb = window.supabase.createClient(cfg.url, cfg.key);
+  } catch (e) { sb = null; }
 
-  /* every cover is [deep, main, light, shade] */
+  var BACKUP_KEY = 'emonium_shared_v1';
+  var db = { users: [], articles: [], applications: [] };
+  var snapshot = null; /* {profiles:{id:json}, articles:{}, applications:{}} */
+  var meId = null;
+  var loadPromise = null;
+  var syncQueue = Promise.resolve();
+  var lastErrorAt = 0;
+
   var COVER_SETS = [
     ['#241a04', '#e6b34d', '#f6d68a', '#3a2c07'],
     ['#04231d', '#1d9e8a', '#3ddbc4', '#0d5c52'],
@@ -17,107 +29,212 @@
     ['#241105', '#d97b36', '#f6c98a', '#3d220c']
   ];
 
-  function daysAgo(n) { return Date.now() - n * 86400000; }
-  function uid(p) { return p + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+  function uid() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+      var r = (Math.random() * 16) | 0;
+      return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+    });
+  }
+  function iso(ts) { try { return ts ? new Date(ts).toISOString() : null; } catch (e) { return null; } }
+  function ms(ts) { var t = ts ? Date.parse(ts) : null; return isNaN(t) ? null : t; }
+  function arr(v) { return Array.isArray(v) ? v.slice() : []; }
 
-  function seed() {
-    var users = [
-      { id: 'u_owner', name: 'Elena Marlowe', email: 'owner@emonium.com', pass: 'owner1234', role: 'owner', createdAt: daysAgo(60) },
-      { id: 'u_mod', name: 'Mara Voss', email: 'mod@emonium.com', pass: 'mod1234', role: 'moderator', createdAt: daysAgo(45) },
-      { id: 'u_poster', name: 'Alex Rivera', email: 'poster@emonium.com', pass: 'poster1234', role: 'poster', createdAt: daysAgo(30) },
-      { id: 'u_viewer', name: 'Sam Reader', email: 'viewer@emonium.com', pass: 'viewer1234', role: 'viewer', createdAt: daysAgo(12) },
-      { id: 'u_pendingmod', name: 'Robin Chen', email: 'robin@emonium.com', pass: 'robin1234', role: 'mod-pending', createdAt: daysAgo(2) }
-    ];
-
-    var applications = [
-      {
-        id: 'app_seed1', userId: 'u_pendingmod', name: 'Robin Chen', email: 'robin@emonium.com',
-        experience: 'I helped moderate a 40k-member reading community for three years, mainly checking submissions for quality and tone before they went live.',
-        reason: 'I love Emonium\'s model — writers write, readers read, and mods quietly keep the standard high. I would like to be one of the quiet ones.',
-        status: 'pending', createdAt: daysAgo(2)
-      }
-    ];
-
-    var articles = [
-      {
-        id: 'a_memory_palace', title: 'The Memory Palace Is Real — And It\'s Older Than You Think',
-        category: 'Science', cover: 1, featured: true,
-        excerpt: 'Two thousand years before spaced repetition apps, Roman orators were walking through imaginary buildings to remember speeches. Neuroscience is now explaining why the trick works — and why it still beats flashcards.',
-        body: '## A building you carry in your head\n\nIn the first century BC, the Roman rhetorician Cicero described a technique for remembering long speeches: imagine a large house, walk through its rooms in a fixed order, and place a vivid image of each thing you must remember in a specific spot. To recall, you simply walk the same route again.\n\nIt sounds like a parlour trick. It is not. Memory competitors still use memory palaces — also called loci journeys — to memorise shuffled decks of cards in under a minute and pi digits by the thousand.\n\n## Why place beats lists\n\nThe hippocampus does not store words well, but it stores **space** superbly. Evolutionarily, an animal that cannot remember where food was, where water was, and where the predator came from does not survive. Navigation is ancient machinery; vocabulary is new.\n\nWhen you bind an abstract item — the word *serendipity*, say — to a specific corner of a familiar kitchen jarred open to reveal a lucky coin, you are renting machinery that has been maintained by natural selection for hundreds of millions of years. Imaging studies show memory athletes activating navigation and scene-processing regions while recalling, even though they never move.\n\n## The modern evidence\n\n- Spaced retrieval practice reliably outperforms re-reading for long-term retention.\n- Distinctiveness matters: bizarre, interactive images are remembered far better than flat associations.\n- The method of loci scales: a single palace can hold hundreds of items if each station is distinct.\n\n## Try it tonight\n\nPick a route you know blindfolded — your home works. Choose five things you keep forgetting. At five fixed stations, place an exaggerated little scene. Tomorrow, walk the route in your head before coffee. If one item is missing, revisit the scene, not the route.\n\nThe Romans were not being poetic. They were being practical — and it turns out they were using the best filing system the brain ever built.',
-        authorId: 'u_poster', authorName: 'Alex Rivera', status: 'published', rejectReason: '',
-        createdAt: daysAgo(9), publishedAt: daysAgo(8), reads: 1284, likes: 214, likedBy: ['u_viewer', 'u_mod'], bookmarkedBy: []
-      },
-      {
-        id: 'a_slow_reading', title: 'Slow Reading in a Fast Feed',
-        category: 'Essays', cover: 0, featured: true,
-        excerpt: 'The feed trains us to skim everything and finish nothing. Slow reading is not nostalgia — it is a skill, and like every skill it can be trained back.',
-        body: '## The skim is not reading\n\nOpen any feed and watch your thumb. You are not reading articles; you are triaging them. Headline, first line, verdict, scroll. The average visit measures attention in seconds, and we have started to call that comprehension.\n\nIt is not. Skimming builds familiarity — the feeling of knowing — without the structure of knowing. You finish a feed full of topics able to start a sentence about each and unable to finish an argument about any.\n\n## What slow reading actually is\n\nSlow reading is a deliberate mismatch with the medium. One text. A timer if you must. A pencil. You read until you can **state the argument back in your own words**, then you argue with it in the margin before you are allowed to have an opinion about it.\n\nIt feels inefficient for exactly one reason: it is efficient at a different timescale. Ten slow articles a month leave more residue than four hundred skimmed headlines, because memory consolidates structure, not exposure.\n\n## A small practice\n\n1. Choose one article per day that earns a full read. Let the rest go.\n2. Set a single question before you start: *what would change my mind here?*\n3. After reading, write three sentences. Not a review — three sentences of your own thinking.\n\nThe feed will still be there tomorrow. It is designed to be. The question is whether you will be reading it, or merely passing through it.',
-        authorId: 'u_poster', authorName: 'Alex Rivera', status: 'published', rejectReason: '',
-        createdAt: daysAgo(5), publishedAt: daysAgo(5), reads: 932, likes: 167, likedBy: ['u_mod'], bookmarkedBy: ['u_viewer']
-      },
-      {
-        id: 'a_hated_songs', title: 'Why We Remember Songs We Hate',
-        category: 'Culture', cover: 2, featured: false,
-        excerpt: 'That advert jingle from 2009 lives in your head rent-free while your own name sometimes does not. The earworm is not a bug — it is memory doing exactly what it was built to do.',
-        body: '## The jingle outlives the song\n\nAsk a room of adults to sing a song from their wedding playlist and most will manage a hum. Ask them to sing a thirty-year-old advertising jingle and the whole room will manage the words — every syllable, in unison, with feeling.\n\nThis is not a failure of taste. It is a predictable consequence of how auditory memory works.\n\n## Repetition with a hook\n\nJingles are engineered the way memory likes: short, melodic, rhythmically predictable, and repeated hundreds of times in emotionally neutral contexts. The brain\'s auditory cortex rehearses loops almost automatically — the same machinery behind the "earworm" songs that cycle uninvited through a Tuesday afternoon.\n\nEmotion usually strengthens memory, but **sheer repetition builds a second, quieter road**. By the hundredth hearing, the melody is encoded procedurally, the way you know how to type your own address: no feeling required.\n\n## Use it on purpose\n\nWriters of mnemonics have known this forever. Set a fact to a rhythm and it sticks; set it to a melody you already know and it sticks faster. The hated song in your head is proof of concept — the machinery works even when the material is worthless.\n\nThe interesting question is not how to evict the jingle. It is what else you have been carelessly teaching your brain by accident.',
-        authorId: 'u_poster', authorName: 'Alex Rivera', status: 'published', rejectReason: '',
-        createdAt: daysAgo(3), publishedAt: daysAgo(2), reads: 641, likes: 98, likedBy: [], bookmarkedBy: []
-      },
-      {
-        id: 'a_forgetting', title: 'A Field Guide to Forgetting on Purpose',
-        category: 'Essays', cover: 4, featured: false,
-        excerpt: 'We treat forgetting as failure, but a healthy memory is supposed to let go. On the strange relief of deliberate forgetting — and how to do it well.',
-        body: '## Forgetting is a feature\n\nEvery archivist knows: a system that keeps everything keeps nothing well. Human memory follows the same rule. Forgetting is not the slow leaking of a broken vessel; it is active, regulated, and essential. Patients who cannot forget — in rare neurological cases — are overwhelmed by detail and unable to generalise.\n\n## How to forget on purpose\n\nDeliberate forgetting rarely means erasing. It means **demoting**: stop rehearsing, stop re-telling, change the cues that bring the memory back. Retrieval practice strengthens what it touches, which is why retelling a grievance weekly keeps it bright for years.\n\n- Starve the loop: decline the retellings that feel like rehearsals.\n- Change the context: new routes, new rooms, new associations.\n- Replace, do not suppress: suppression rebounds; substitution does not.\n\n## The relief\n\nTo forget on purpose is to decide what gets to stay in the small, bright room of attention. The archive can keep the rest. You do not have to carry the whole building — you only have to live in it.',
-        authorId: 'u_poster', authorName: 'Alex Rivera', status: 'pending', rejectReason: '',
-        createdAt: daysAgo(1), publishedAt: null, reads: 0, likes: 0, likedBy: [], bookmarkedBy: []
-      }
-    ];
-
-    return { users: users, articles: articles, applications: applications };
+  function mapProfile(r) {
+    return { id: r.id, name: r.name || '', email: r.email || '', role: r.role || 'viewer', createdAt: ms(r.created_at) || Date.now() };
+  }
+  function rowProfile(u) {
+    return { id: u.id, name: u.name || '', email: u.email || '', role: u.role || 'viewer', created_at: iso(u.createdAt) };
+  }
+  function mapArticle(r) {
+    return {
+      id: r.id, title: r.title || '', category: r.category || 'Essays', excerpt: r.excerpt || '',
+      body: r.body || '', cover: (typeof r.cover === 'number' ? r.cover : 0), featured: !!r.featured,
+      authorId: r.author_id || null, authorName: r.author_name || '',
+      status: r.status || 'pending', rejectReason: r.reject_reason || '', decidedBy: r.decided_by || null,
+      createdAt: ms(r.created_at) || Date.now(), publishedAt: ms(r.published_at),
+      reads: r.reads || 0, likes: arr(r.likes), bookmarkedBy: arr(r.bookmarked_by)
+    };
+  }
+  function rowArticle(a) {
+    return {
+      id: a.id, title: a.title || '', category: a.category || 'Essays', excerpt: a.excerpt || '',
+      body: a.body || '', cover: a.cover || 0, featured: !!a.featured,
+      author_id: a.authorId || null, author_name: a.authorName || '',
+      status: a.status || 'pending', reject_reason: a.rejectReason || '', decided_by: a.decidedBy || null,
+      reads: a.reads || 0, likes: arr(a.likes), bookmarked_by: arr(a.bookmarkedBy),
+      created_at: iso(a.createdAt), published_at: iso(a.publishedAt)
+    };
+  }
+  function mapApp(r) {
+    return {
+      id: r.id, userId: r.user_id || null, name: r.name || '', email: r.email || '',
+      experience: r.experience || '', reason: r.reason || '', prevRole: r.prev_role || 'viewer',
+      status: r.status || 'pending', createdAt: ms(r.created_at) || Date.now()
+    };
+  }
+  function rowApp(a) {
+    return {
+      id: a.id, user_id: a.userId || null, name: a.name || '', email: a.email || '',
+      experience: a.experience || '', reason: a.reason || '', prev_role: a.prevRole || 'viewer',
+      status: a.status || 'pending', created_at: iso(a.createdAt)
+    };
   }
 
-  var db;
-  try {
-    var raw = localStorage.getItem(DB_KEY);
-    db = raw ? JSON.parse(raw) : seed();
-    if (!db.users || !db.articles || !db.applications) db = seed();
-  } catch (e) { db = seed(); }
-
-  function save() {
-    try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch (e) {}
+  function snapshotTake() {
+    snapshot = { profiles: {}, articles: {}, applications: {} };
+    db.users.forEach(function (u) { snapshot.profiles[u.id] = JSON.stringify(rowProfile(u)); });
+    db.articles.forEach(function (a) { snapshot.articles[a.id] = JSON.stringify(rowArticle(a)); });
+    db.applications.forEach(function (a) { snapshot.applications[a.id] = JSON.stringify(rowApp(a)); });
   }
-  save();
-
-  function sessionUserId() {
-    try { return localStorage.getItem(SESSION_KEY); } catch (e) { return null; }
+  function backupLocal() {
+    try { localStorage.setItem(BACKUP_KEY, JSON.stringify(db)); } catch (e) {}
   }
-  function setSession(id) {
+  function loadBackup() {
     try {
-      if (id) localStorage.setItem(SESSION_KEY, id); else localStorage.removeItem(SESSION_KEY);
+      var raw = localStorage.getItem(BACKUP_KEY) || localStorage.getItem('emonium_v1');
+      var data = raw ? JSON.parse(raw) : null;
+      if (data && data.articles && data.users && data.applications) {
+        db = {
+          users: data.users.map(function (u) { return { id: u.id, name: u.name, email: u.email, role: u.role, createdAt: u.createdAt }; }),
+          articles: data.articles, applications: data.applications
+        };
+        snapshotTake();
+      }
     } catch (e) {}
   }
+  function notify() {
+    try { window.dispatchEvent(new CustomEvent('emonium-data')); } catch (e) {}
+  }
+  function reportSyncError(table, message) {
+    var now = Date.now();
+    if (now - lastErrorAt < 8000) return;
+    lastErrorAt = now;
+    console.warn('[Emonium sync]', table, message);
+    try { window.dispatchEvent(new CustomEvent('emonium-sync-error', { detail: { table: table, message: message } })); } catch (e) {}
+  }
+
+  function loadData() {
+    if (loadPromise) return loadPromise;
+    loadPromise = (async function () {
+      try {
+        if (!sb) throw new Error('Supabase client unavailable');
+        var sess = await sb.auth.getSession();
+        var user = sess && sess.data && sess.data.session ? sess.data.session.user : null;
+        meId = user ? user.id : null;
+        var artP = sb.from('articles').select('*').order('created_at', { ascending: false });
+        var appP = sb.from('applications').select('*').order('created_at', { ascending: true });
+        var profP = user ? sb.from('profiles').select('*') : Promise.resolve({ data: [], error: null });
+        var res = await Promise.all([artP, appP, profP]);
+        if (res[0].error) throw res[0].error;
+        db = {
+          articles: (res[0].data || []).map(mapArticle),
+          applications: res[1].error ? [] : (res[1].data || []).map(mapApp),
+          users: res[2].error ? [] : (res[2].data || []).map(mapProfile)
+        };
+        snapshotTake();
+        backupLocal();
+      } finally {
+        loadPromise = null;
+      }
+    })();
+    return loadPromise;
+  }
+
+  async function syncTable(table, rows, snap) {
+    var cur = {};
+    rows.forEach(function (r) { cur[r.id] = JSON.stringify(r); });
+    var changed = rows.filter(function (r) { return snap[r.id] !== cur[r.id]; });
+    var deletedIds = Object.keys(snap).filter(function (id) { return !cur.hasOwnProperty(id); });
+    if (changed.length) {
+      var up = await sb.from(table).upsert(changed);
+      if (up.error) reportSyncError(table, up.error.message);
+      else changed.forEach(function (r) { snap[r.id] = cur[r.id]; });
+    }
+    if (deletedIds.length) {
+      var del = await sb.from(table).delete().in('id', deletedIds);
+      if (del.error) reportSyncError(table, del.error.message);
+      else deletedIds.forEach(function (id) { delete snap[id]; });
+    }
+  }
+
+  async function syncDiff() {
+    if (!sb || !snapshot || !meId) return;
+    await syncTable('profiles', db.users.map(rowProfile), snapshot.profiles);
+    await syncTable('articles', db.articles.map(rowArticle), snapshot.articles);
+    await syncTable('applications', db.applications.map(rowApp), snapshot.applications);
+  }
+
+  function save() {
+    backupLocal();
+    syncQueue = syncQueue.then(syncDiff).catch(function (e) { reportSyncError('sync', e && e.message); });
+    return syncQueue;
+  }
+
+  async function refresh() {
+    try { await loadData(); } catch (e) { loadBackup(); }
+    notify();
+  }
+
+  if (sb) {
+    try {
+      sb.auth.onAuthStateChange(function (event) {
+        if (event === 'SIGNED_IN' || event === 'SIGNED_OUT') {
+          loadData().catch(function () {}).then(notify);
+        }
+      });
+    } catch (e) {}
+  }
+
+  var ready = (async function () {
+    try { await loadData(); } catch (e) { loadBackup(); }
+  })();
 
   window.Store = {
     covers: COVER_SETS,
     uid: uid,
+    sb: sb,
+    ready: ready,
+    reload: refresh,
+    resetDemo: refresh,
     db: function () { return db; },
     save: save,
+    setSession: function (id) { meId = id; },
     userById: function (id) { return db.users.find(function (u) { return u.id === id; }) || null; },
     userByEmail: function (email) {
       email = (email || '').trim().toLowerCase();
-      return db.users.find(function (u) { return u.email.toLowerCase() === email; }) || null;
+      return db.users.find(function (u) { return (u.email || '').toLowerCase() === email; }) || null;
     },
     currentUser: function () {
-      var id = sessionUserId();
-      return id ? (db.users.find(function (u) { return u.id === id; }) || null) : null;
+      if (!meId) return null;
+      return db.users.find(function (u) { return u.id === meId; }) || null;
     },
-    setSession: setSession,
     addUser: function (u) { db.users.push(u); save(); return u; },
     addApplication: function (a) { db.applications.push(a); save(); return a; },
     addArticle: function (a) { db.articles.unshift(a); save(); return a; },
     articleById: function (id) { return db.articles.find(function (a) { return a.id === id; }) || null; },
-    resetDemo: function () {
-      db = seed(); save(); setSession(null);
+    /* ---- Supabase auth wrappers used by app.js ---- */
+    signIn: function (email, password) {
+      return sb.auth.signInWithPassword({ email: email, password: password });
+    },
+    signUp: async function (opts) {
+      var res = await sb.auth.signUp({
+        email: opts.email,
+        password: opts.password,
+        options: { data: { name: opts.name, role: opts.profileRole || 'viewer' } }
+      });
+      if (res.error) return { error: res.error };
+      var user = res.data && res.data.user ? res.data.user : null;
+      var session = res.data && res.data.session ? res.data.session : null;
+      if (session && user) meId = user.id;
+      return { error: null, userId: user ? user.id : null, hasSession: !!session };
+    },
+    insertApplication: function (row) {
+      return sb.from('applications').insert(row);
+    },
+    signOut: async function () {
+      try { if (sb) await sb.auth.signOut(); } catch (e) {}
+      meId = null;
     }
   };
 })();
