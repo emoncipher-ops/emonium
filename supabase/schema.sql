@@ -113,6 +113,12 @@ alter table public.profiles     enable row level security;
 alter table public.articles     enable row level security;
 alter table public.applications enable row level security;
 
+-- API access grants (the RLS policies below still decide who may do what)
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on public.profiles     to anon, authenticated;
+grant select, insert, update, delete on public.articles     to anon, authenticated;
+grant select, insert, update, delete on public.applications to anon, authenticated;
+
 -- profiles: you see your own row (owner/mods see all), owner manages
 drop policy if exists profiles_select on public.profiles;
 create policy profiles_select on public.profiles for select
