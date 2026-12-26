@@ -684,7 +684,7 @@
       .map(function (a) { return articleRow(a, u, { manage: true, owner: true }); }).join('');
 
     return '<div class="page wrap">' +
-      '<div class="dash-head"><div><span class="eyebrow">Owner end · The console</span><h1>The whole house, Elena.</h1><p class="muted" style="margin:0">Approve moderators, manage every account, and keep a final hand on every article.</p></div>' +
+      '<div class="dash-head"><div><span class="eyebrow">Owner end · The console</span><h1>The whole house, ' + esc(u.name.split(' ')[0]) + '.</h1><p class="muted" style="margin:0">Approve moderators, manage every account, and keep a final hand on every article.</p></div>' +
       '<div style="display:flex;gap:10px;flex-wrap:wrap"><a class="btn btn-sm" href="#/queue">Mod queue (' + pending().length + ')</a><a class="btn btn-gold btn-sm" href="#/write">Write as owner</a></div></div>' +
       '<div class="stats">' +
         statCard(allArticles().length, 'Articles total', published().length + ' published · ' + pending().length + ' pending') +
